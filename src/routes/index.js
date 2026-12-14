@@ -3,11 +3,14 @@ import {createRouterGuard} from "./guard/index.js";
 import routesApp from "./routesApp.js";
 import routesError from "./routesError.js";
 
-// 应用路由在此集中组装：业务路由在前，兜底 404 保持在最后。
-// 显式导入路由表，避免将路由实例或 guard 工具误当成路由数组。
+/** 全站共用的 Web History 路由实例，常规路由在前，未匹配的路径交给 404 页。 */
 const router = createRouter({
     history: createWebHistory(),
     routes: [...routesApp, ...routesError],
+    /**
+     * 优先恢复历史滚动位置。新导航有锚点时为顶栏留出 68 像素，否则回到页面左上角。
+     * 启用减少动态时，锚点滚动交给浏览器按 auto 行为处理。
+     */
     scrollBehavior(to, from, savedPosition) {
         if (savedPosition) {
             return savedPosition;

@@ -1,5 +1,9 @@
 import Home from "../view/index/Main.vue";
 
+/**
+ * 常规页面路由。首页随入口加载，其他页面在导航时按需加载。
+ * @type {import('vue-router').RouteRecordRaw[]}
+ */
 export default [
     {
         path: '/',

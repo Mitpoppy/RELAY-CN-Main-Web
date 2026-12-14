@@ -2,10 +2,12 @@
 import { computed } from 'vue';
 
 const props = defineProps({
+  /** 装饰图标的路径键，未找到时使用 open 图案。可访问名称由外层控件提供。 */
   name: {
     type: String,
     required: true,
   },
+  /** SVG 的宽高，数字和数字字符串使用像素，其他字符串直接用作 CSS 长度。 */
   size: {
     type: [Number, String],
     default: 24,

@@ -201,6 +201,8 @@ const updateNavbarCompact = () => {
 };
 
 const toggleMenu = () => {
+  // CSS 可能先于媒体查询通知显示按钮。先同步断点，迟到的通知便不会关掉新菜单。
+  handleBreakpointChange();
   isMenuOpen.value = !isMenuOpen.value;
   openDropdown.value = null;
   if (isMenuOpen.value) {
@@ -276,6 +278,7 @@ const handleInternalNavigation = (targetPath) => {
 };
 
 const toggleDropdown = (index) => {
+  handleBreakpointChange();
   openDropdown.value = openDropdown.value === index ? null : index;
 };
 

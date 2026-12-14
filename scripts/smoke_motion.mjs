@@ -29,6 +29,32 @@ async function assertCanvasIdle(page, reason) {
 
 try {
   browser = await chromium.launch();
+  // 样式先切换到窄屏、媒体查询通知晚于用户点击时，点击仍应有效。
+  const delayed = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  await delayed.addInitScript(() => {
+    const match = window.matchMedia.bind(window);
+    window.matchMedia = query => {
+      const media = match(query);
+      if (query.includes('max-width')) {
+        const add = media.addEventListener.bind(media);
+        media.addEventListener = (type, callback) => add(type, () => { window.notifyBreakpoint = callback; });
+      }
+      return media;
+    };
+  });
+  await ready(delayed);
+  await delayed.setViewportSize({ width: 844, height: 300 });
+  await delayed.waitForFunction(() => typeof window.notifyBreakpoint === 'function');
+  const delayedMenu = delayed.locator('button[aria-controls="header-nav"]');
+  await delayedMenu.click();
+  assert.equal(await delayedMenu.getAttribute('aria-expanded'), 'true');
+  await delayed.evaluate(() => window.notifyBreakpoint());
+  assert.equal(await delayedMenu.getAttribute('aria-expanded'), 'true', 'Late breakpoint closed the menu');
+  await delayed.locator('#header-nav a[href="/About"]').click();
+  await delayed.waitForURL(`${base}/About`);
+  await delayed.close();
+  checks++;
+
   // 浏览器没有媒体查询或只有旧监听接口时，首页、菜单和地球仍应可用。
   for (const mode of ['missing', 'legacy']) {
     const page = await browser.newPage({ viewport: { width: 375, height: 812 } });
@@ -160,9 +186,13 @@ try {
   await menu.click();
   await page.locator('#header-nav a[href="/About"]').focus();
   await page.setViewportSize({ width: 1440, height: 900 });
+  // 顶级链接在两种布局中都能保持焦点。等桌面断点确实收起菜单，
+  // 否则浏览器可能把连续两次改宽合并，下一次点击反而关掉已打开的菜单。
+  await page.locator('button[aria-controls="header-nav"][aria-expanded="false"]').waitFor({ state: 'attached' });
   await page.locator('#header-nav a[href="/About"]:focus').waitFor();
 
   await page.setViewportSize({ width: 844, height: 300 });
+  await page.locator('button[aria-controls="header-nav"]:focus').waitFor();
   await menu.click();
   await page.locator('button[aria-controls="header-nav-dropdown-0"]').click();
   await page.locator('#header-nav a[href="https://dash.rw.der.kim"]').scrollIntoViewIfNeeded();

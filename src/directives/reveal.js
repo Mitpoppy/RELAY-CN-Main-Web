@@ -1,10 +1,4 @@
-// 滚动入场动效：元素进入视口后淡入 + 上移一次。
-//
-// 设计约束：
-// 1. 只在支持 IntersectionObserver 且用户未要求「减少动态」时启用；其余情况元素保持
-//    静态显示，不会出现内容被永久隐藏的问题。
-// 2. 首屏已经可见的元素直接播放，避免多一次隐藏/显示切换造成的闪烁。
-// 3. 动画结束后清除类名，避免残留的 animation-fill-mode 覆盖元素自身的 hover 变换。
+import { createMediaQuery } from '../mediaQuery.js';
 
 const PENDING_CLASS = 'reveal-pending';
 const PLAYING_CLASS = 'reveal-in';
@@ -13,9 +7,8 @@ const VIEWPORT_RATIO = 0.92;
 
 let observer = null;
 const activeElements = new Map();
-const motionQuery = typeof window !== 'undefined'
-  ? window.matchMedia('(prefers-reduced-motion: reduce)')
-  : null;
+const motionQuery = createMediaQuery('(prefers-reduced-motion: reduce)');
+let stopMotionListener;
 
 const handleMotionChange = () => {
   if (motionQuery.matches) {
@@ -23,12 +16,14 @@ const handleMotionChange = () => {
   }
 };
 
+/** 正延时按毫秒四舍五入，未指定、非有限数或负值均不延时。 */
 const normalizeDelay = (value) => {
   const raw = value && typeof value === 'object' ? value.delay : value;
   const delay = Number(raw);
   return Number.isFinite(delay) && delay > 0 ? Math.round(delay) : 0;
 };
 
+/** 清理等待和播放状态，避免动画的填充模式覆盖元素自身的悬停变换。 */
 const finish = (element) => {
   const state = activeElements.get(element);
   if (state) {
@@ -38,7 +33,8 @@ const finish = (element) => {
     observer?.unobserve(element);
     activeElements.delete(element);
     if (!activeElements.size) {
-      motionQuery?.removeEventListener('change', handleMotionChange);
+      stopMotionListener();
+      stopMotionListener = undefined;
     }
   }
   element.classList.remove(PENDING_CLASS, PLAYING_CLASS);
@@ -90,9 +86,15 @@ const isInInitialViewport = (element) => {
   return rect.bottom > 0 && rect.top < window.innerHeight * VIEWPORT_RATIO;
 };
 
+/**
+ * v-reveal 在元素进入视口时播放一次淡入上移动画。用户要求减少动态、
+ * 无法监听该偏好或缺少视口观察器时，内容始终静态可见。
+ * @type {import('vue').ObjectDirective<HTMLElement, number | { delay: number } | undefined>}
+ */
 export default {
+  /** 首屏元素直接播放，其余等待进入视口。绑定值可直接给出毫秒数或包含 delay 的对象。 */
   mounted(element, binding) {
-    if (motionQuery?.matches) {
+    if (!motionQuery || motionQuery.matches) {
       return;
     }
 
@@ -112,7 +114,7 @@ export default {
       },
     };
     if (!activeElements.size) {
-      motionQuery?.addEventListener('change', handleMotionChange);
+      stopMotionListener = motionQuery.listen(handleMotionChange);
     }
     activeElements.set(element, state);
     element.addEventListener('focusin', state.onFocus);
@@ -134,6 +136,7 @@ export default {
     io.observe(element);
   },
 
+  /** 卸载时取消观察和计时，最后一个元素退出时解除动态偏好监听。 */
   unmounted(element) {
     finish(element);
   },

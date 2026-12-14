@@ -149,6 +149,7 @@ import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { serviceLinks } from '../../data/serviceLinks';
 import { useI18n } from '../../i18n';
+import { createMediaQuery } from '../../mediaQuery.js';
 
 const isCompact = ref(false);
 const isMenuOpen = ref(false);
@@ -156,8 +157,11 @@ const openDropdown = ref(null);
 const navbarElement = ref(null);
 const menuButton = ref(null);
 const navPanel = ref(null);
-const mobileQuery = window.matchMedia('(max-width: 1023.98px)');
-const isMobile = ref(mobileQuery.matches);
+const mobileQuery = createMediaQuery('(max-width: 1023.98px)');
+/** 缺少媒体查询时按 CSS 的桌面断点判断折叠状态。 */
+const isMobileViewport = () => mobileQuery?.matches ?? (window.innerWidth < 1024);
+const isMobile = ref(isMobileViewport());
+let stopBreakpointListener;
 const dropdownButtons = ref([]);
 const route = useRoute();
 const router = useRouter();
@@ -233,8 +237,11 @@ const handleFocusOut = (event) => {
   }
 };
 
+/** 仅在跨越断点时收起菜单，避免手机地址栏伸缩导致菜单意外关闭。 */
 const handleBreakpointChange = () => {
-  isMobile.value = mobileQuery.matches;
+  const mobile = isMobileViewport();
+  if (mobile === isMobile.value) return;
+  isMobile.value = mobile;
   const activeElement = document.activeElement;
   let focusTarget = null;
   // 断点两侧都会隐藏控件：手机隐藏导航，桌面隐藏汉堡和已展开的子菜单。
@@ -296,13 +303,18 @@ onMounted(() => {
   updateNavbarCompact();
   window.addEventListener('scroll', updateNavbarCompact, { passive: true });
   document.addEventListener('pointerdown', handleDocumentPointerDown);
-  mobileQuery.addEventListener('change', handleBreakpointChange);
+  if (mobileQuery) {
+    stopBreakpointListener = mobileQuery.listen(handleBreakpointChange);
+  } else {
+    window.addEventListener('resize', handleBreakpointChange);
+    stopBreakpointListener = () => window.removeEventListener('resize', handleBreakpointChange);
+  }
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener('scroll', updateNavbarCompact);
   document.removeEventListener('pointerdown', handleDocumentPointerDown);
-  mobileQuery.removeEventListener('change', handleBreakpointChange);
+  stopBreakpointListener?.();
 });
 </script>
 

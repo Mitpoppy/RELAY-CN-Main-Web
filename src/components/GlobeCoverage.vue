@@ -6,11 +6,12 @@ import landTopology from 'world-atlas/land-110m.json';
 import worldMapUrl from '../assets/image/world-map.svg';
 import { AUTO_RESUME_DELAY, INERTIA_STOP, applyDrag, flickVelocity, stepRotation } from './globeRotation';
 import { useI18n } from '../i18n';
+import { createMediaQuery } from '../mediaQuery.js';
 
 // 多节点覆盖：用 d3-geo 的正射投影在 2D canvas 上画一颗可拖动的点阵/矢量地球。
-// 不依赖 WebGL，任何浏览器（含关闭硬件加速、远程桌面、内置 WebView）都能渲染与拖动。
+// 不依赖 WebGL，无法获取 2D 上下文时改用静态地图。
 const props = defineProps({
-  // [{ city, lat, lng }]
+  /** 节点列表。按以度为单位的 lng、lat 投影，只绘制当前朝向观察者的节点。 */
   markers: { type: Array, default: () => [] },
 });
 
@@ -64,8 +65,11 @@ let resizeObserver = null;
 let intersectionObserver = null;
 let inView = true;
 let redrawNeeded = true;
-let densityQuery = null;
-const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+let stopDensityListener;
+let stopMotionListener;
+const motionQuery = createMediaQuery('(prefers-reduced-motion: reduce)');
+/** 无法跟踪动态偏好时禁用自转和惯性，仍响应直接拖动。 */
+const reduceMotion = () => motionQuery?.matches ?? true;
 
 // 视角：phi = 经度（弧度），theta = 纬度（弧度）
 let phi = 1.83; // 约 105°E，正对东亚
@@ -211,7 +215,7 @@ const tick = (time) => {
     velocity,
     isDragging: activePointerId !== null,
     autoRotate,
-    reduceMotion: motionQuery.matches,
+    reduceMotion: reduceMotion(),
     inView,
   }, delta);
   phi = next.phi;
@@ -224,7 +228,7 @@ const tick = (time) => {
 
 // 离屏或静止时停止预约帧；拖动、尺寸和动态偏好变化时只按需重画。
 const updateRendering = () => {
-  const moving = activePointerId === null && !motionQuery.matches
+  const moving = activePointerId === null && !reduceMotion()
     && (autoRotate || Math.abs(velocity) > INERTIA_STOP);
   if (!ctx || !projection || !inView || document.hidden || (!redrawNeeded && !moving)) {
     window.cancelAnimationFrame(rafId);
@@ -359,7 +363,7 @@ const endDrag = (cancelled = false) => {
     canvas.value.releasePointerCapture(pointerId);
   }
   canvas.value?.classList.remove('is-dragging');
-  if (cancelled || motionQuery.matches || performance.now() - lastPointerTime > 120) {
+  if (cancelled || reduceMotion() || performance.now() - lastPointerTime > 120) {
     velocity = 0;
   }
   scheduleAutoRotate();
@@ -384,10 +388,11 @@ const handleResize = () => {
   }, 160);
 };
 
+/** 缩放或切换显示器后，以新的设备像素比重新订阅下一次变化。 */
 const watchDensity = () => {
-  densityQuery?.removeEventListener('change', handleDensityChange);
-  densityQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
-  densityQuery.addEventListener('change', handleDensityChange);
+  stopDensityListener?.();
+  const densityQuery = createMediaQuery(`(resolution: ${window.devicePixelRatio}dppx)`);
+  stopDensityListener = densityQuery?.listen(handleDensityChange);
 };
 
 const handleDensityChange = () => {
@@ -448,7 +453,7 @@ onMounted(() => {
   }
 
   window.addEventListener('resize', handleResize);
-  motionQuery.addEventListener('change', handleMotionChange);
+  stopMotionListener = motionQuery?.listen(handleMotionChange);
   document.addEventListener('visibilitychange', handleVisibilityChange);
 });
 
@@ -462,8 +467,8 @@ onBeforeUnmount(() => {
   intersectionObserver?.disconnect();
   resizeObserver?.disconnect();
   window.removeEventListener('resize', handleResize);
-  motionQuery.removeEventListener('change', handleMotionChange);
-  densityQuery?.removeEventListener('change', handleDensityChange);
+  stopMotionListener?.();
+  stopDensityListener?.();
   document.removeEventListener('visibilitychange', handleVisibilityChange);
   canvas.value?.removeEventListener('pointerdown', handlePointerDown);
   canvas.value?.removeEventListener('lostpointercapture', handlePointerEnd);

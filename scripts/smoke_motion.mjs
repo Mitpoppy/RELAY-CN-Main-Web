@@ -29,6 +29,71 @@ async function assertCanvasIdle(page, reason) {
 
 try {
   browser = await chromium.launch();
+  // 浏览器没有媒体查询或只有旧监听接口时，首页、菜单和地球仍应可用。
+  for (const mode of ['missing', 'legacy']) {
+    const page = await browser.newPage({ viewport: { width: 375, height: 812 } });
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('console', message => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    await page.addInitScript(mode => {
+      if (mode === 'missing') {
+        window.matchMedia = undefined;
+        return;
+      }
+      const match = window.matchMedia.bind(window);
+      window.matchMedia = query => {
+        const media = match(query);
+        return {
+          get matches() { return media.matches; },
+          addListener: media.addListener.bind(media),
+          removeListener: media.removeListener.bind(media),
+        };
+      };
+    }, mode);
+    await ready(page);
+    assert.deepEqual(errors, []);
+    const menu = page.locator('button[aria-controls="header-nav"]');
+    const panel = page.locator('#header-nav');
+    assert(await panel.evaluate(node => node.inert));
+    await menu.click();
+    await page.setViewportSize({ width: 812, height: 375 });
+    await page.locator('#header-nav a[href="/About"]').focus();
+    assert.equal(await menu.getAttribute('aria-expanded'), 'true');
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.locator('button[aria-controls="header-nav"][aria-expanded="false"]').waitFor({ state: 'attached' });
+    assert.equal(await panel.evaluate(node => node.inert), false);
+    if (mode === 'legacy') {
+      assert(await page.locator('.reveal-pending').count() > 0);
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+    }
+    await page.waitForFunction(() => !document.querySelector('.reveal-pending, .reveal-in'));
+    const canvas = page.locator('.globe-canvas');
+    await canvas.scrollIntoViewIfNeeded();
+    await page.waitForFunction(() => {
+      const node = document.querySelector('.globe-canvas');
+      // 跨断点后先等画布同步新尺寸，避免把分辨率变化当成自转。
+      const holder = node.parentElement;
+      return node.width === Math.min(holder.clientWidth, holder.clientHeight)
+        && node.getContext('2d').getImageData(node.width / 2, node.height / 2, 1, 1).data[3] > 0;
+    });
+    const before = await canvas.evaluate(node => node.toDataURL());
+    await page.waitForTimeout(350);
+    assert(await canvas.evaluate((node, image) => node.toDataURL() === image, before), 'Static globe kept rotating');
+    const box = await canvas.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width / 2 + 80, box.y + box.height / 2);
+    await page.mouse.up();
+    await page.waitForFunction(value => document.querySelector('.globe-canvas').toDataURL() !== value, before);
+    await page.locator('#header-nav a[href="/About"]').click();
+    await page.waitForURL(`${base}/About`);
+    assert.deepEqual(errors, []);
+    await page.close();
+    checks++;
+  }
+
   // 观察逐字呈现期间的实际几何位置，覆盖英文换行和减少动态下的品牌打字。
   for (const viewport of [{ width: 390, height: 844 }, { width: 667, height: 280 }]) {
     for (const reducedMotion of ['reduce', 'no-preference']) {

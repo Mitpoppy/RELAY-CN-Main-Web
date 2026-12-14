@@ -8,7 +8,7 @@ afterEach(() => {
   delete globalThis.IntersectionObserver;
 });
 
-async function setup({ reduceMotion = false, hasObserver = true } = {}) {
+async function setup({ reduceMotion = false, hasObserver = true, media = 'modern' } = {}) {
   const timers = new Map();
   const observed = new Set();
   const motionListeners = new Set();
@@ -16,9 +16,14 @@ async function setup({ reduceMotion = false, hasObserver = true } = {}) {
   let observerCallback;
   const motionQuery = {
     matches: reduceMotion,
-    addEventListener: (_type, callback) => motionListeners.add(callback),
-    removeEventListener: (_type, callback) => motionListeners.delete(callback),
   };
+  if (media === 'modern') {
+    motionQuery.addEventListener = (_type, callback) => motionListeners.add(callback);
+    motionQuery.removeEventListener = (_type, callback) => motionListeners.delete(callback);
+  } else if (media === 'legacy') {
+    motionQuery.addListener = callback => motionListeners.add(callback);
+    motionQuery.removeListener = callback => motionListeners.delete(callback);
+  }
   class Observer {
     constructor(callback) { observerCallback = callback; }
     observe(element) { observed.add(element); }
@@ -26,7 +31,7 @@ async function setup({ reduceMotion = false, hasObserver = true } = {}) {
   }
   globalThis.window = {
     innerHeight: 800,
-    matchMedia: () => motionQuery,
+    matchMedia: media === 'missing' ? undefined : () => motionQuery,
     IntersectionObserver: hasObserver ? Observer : undefined,
     setTimeout: (callback, delay) => { timers.set(++timerId, { callback, delay }); return timerId; },
     clearTimeout: id => timers.delete(id),
@@ -125,8 +130,18 @@ test('动态偏好变化清理所有待播放及播放中的元素', async () =>
   assertFinished(playing, fixture);
 });
 
-test('减少动态或缺少观察器时内容保持静态可见', async () => {
-  for (const options of [{ reduceMotion: true }, { hasObserver: false }]) {
+test('旧版媒体查询也能在减少动态时结束入场并解除监听', async () => {
+  const fixture = await setup({ media: 'legacy' });
+  const target = element();
+  fixture.reveal.mounted(target, { value: 80 });
+  assert(target.classes.has('reveal-pending'));
+  assert.equal(fixture.motionListeners.size, 1);
+  fixture.reduceMotion();
+  assertFinished(target, fixture);
+});
+
+test('减少动态、缺少观察器或无法监听动态偏好时内容保持静态可见', async () => {
+  for (const options of [{ reduceMotion: true }, { hasObserver: false }, { media: 'missing' }, { media: 'static' }]) {
     const fixture = await setup(options);
     const target = element();
     fixture.reveal.mounted(target, { value: 80 });

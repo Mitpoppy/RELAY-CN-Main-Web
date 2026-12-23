@@ -605,7 +605,7 @@ async def audit_navigation_breakpoints(browser):
         assert active_state["backgroundColor"] not in ("rgba(0, 0, 0, 0)", "transparent"), (
             f"navigation-breakpoints: {width}px active link needs a non-color background: {active_state}"
         )
-        # 底线标记可以是 box-shadow，也可以是独立伪元素；只要有非纯颜色的形状即可。
+        # 底线标记：移动端是链路上的 ::before；桌面端是共用的滑动指示线（.nav-indicator）。
         has_shape_marker = (
             active_state["boxShadow"] != "none"
             or (
@@ -613,9 +613,35 @@ async def audit_navigation_breakpoints(browser):
                 and active_state["markerHeight"] not in ("auto", "0px")
             )
         )
-        assert has_shape_marker, (
-            f"navigation-breakpoints: {width}px active link needs a non-color underline: {active_state}"
-        )
+        if not expects_mobile:
+            indicator_state = await page.evaluate(
+                """() => {
+                  const mark = document.querySelector('#header-nav .nav-indicator');
+                  const active = document.querySelector('#header-nav a[aria-current="page"]');
+                  if (!mark || !active) return null;
+                  const markBox = mark.getBoundingClientRect();
+                  const activeBox = active.getBoundingClientRect();
+                  return {
+                    width: markBox.width,
+                    opacity: parseFloat(getComputedStyle(mark).opacity),
+                    aligned: Math.abs(markBox.left - activeBox.left) < 2
+                      && Math.abs(markBox.width - activeBox.width) < 2,
+                  };
+                }"""
+            )
+            has_shape_marker = bool(
+                indicator_state
+                and indicator_state["width"] > 0
+                and indicator_state["opacity"] > 0
+                and indicator_state["aligned"]
+            ), indicator_state
+            assert has_shape_marker, (
+                f"navigation-breakpoints: {width}px active link needs an aligned underline indicator: {indicator_state}"
+            )
+        else:
+            assert has_shape_marker, (
+                f"navigation-breakpoints: {width}px active link needs a non-color underline: {active_state}"
+            )
         if width in (768, 1023, 1024):
             await page.screenshot(path=str(OUT_DIR / f"navigation-{width}.png"), full_page=True)
         snapshots.append({"width": width, "mobile": expects_mobile})

@@ -659,16 +659,38 @@ button:focus-visible,
 }
 
 .capability-card {
+  position: relative;
   min-height: 260px;
   padding: 34px 28px 30px;
   border-right: 1px solid var(--portal-line);
   background: transparent;
-  transition: background 0.25s ease, transform 0.25s ease;
+  transition: background 0.28s ease, transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.capability-card::before {
+  content: "";
+  position: absolute;
+  top: -1px;
+  right: 0;
+  left: 0;
+  height: 2px;
+  background: var(--portal-blue);
+  opacity: 0;
+  transform: scaleX(0);
+  transform-origin: center;
+  transition:
+    transform 0.32s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.22s ease;
 }
 
 .capability-card:hover {
   background: rgba(0, 132, 204, 0.05);
   transform: translateY(-3px);
+}
+
+.capability-card:hover::before {
+  opacity: 1;
+  transform: scaleX(1);
 }
 
 .capability-card:last-child {
@@ -678,7 +700,7 @@ button:focus-visible,
 .capability-icon {
   display: block;
   color: var(--portal-blue);
-  transition: transform 0.25s ease;
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .capability-card:hover .capability-icon {
@@ -708,12 +730,29 @@ button:focus-visible,
   padding: 22px 0;
   border-bottom: 1px solid var(--portal-line);
   color: var(--portal-ink);
-  transition: padding 0.2s ease, color 0.2s ease;
+  transition: color 0.22s ease, background-color 0.22s ease;
 }
 
 .resource-link:hover {
   color: var(--portal-blue);
-  padding-left: 10px;
+}
+
+.resource-link > span,
+.resource-icon,
+.resource-open-icon {
+  transition:
+    transform 0.26s cubic-bezier(0.22, 1, 0.36, 1),
+    color 0.22s ease;
+}
+
+.resource-link:hover > span,
+.resource-link:hover .resource-icon {
+  transform: translateX(6px);
+}
+
+.resource-link:hover .resource-open-icon {
+  color: var(--portal-blue);
+  transform: translate(3px, -1px);
 }
 
 .resource-icon {
@@ -822,14 +861,53 @@ button:focus-visible,
 }
 
 .node-list li {
-  padding: 8px 12px;
+  margin: 0;
+}
+
+.node-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 14px;
   border: 1px solid var(--portal-line);
   border-radius: 8px;
-  background: rgba(244, 248, 251, 0.58);
+  background: rgba(244, 248, 251, 0.72);
   color: var(--portal-ink-soft);
   font-size: 13px;
   font-weight: 700;
-  backdrop-filter: blur(10px);
+  cursor: pointer;
+  transition:
+    border-color 0.2s ease,
+    background-color 0.2s ease,
+    color 0.2s ease,
+    transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.node-chip:hover {
+  border-color: rgba(0, 115, 176, 0.45);
+  color: var(--portal-blue);
+  transform: translateY(-1px);
+}
+
+.node-chip.is-active {
+  border-color: var(--portal-blue);
+  background: rgba(0, 115, 176, 0.08);
+  color: var(--portal-blue);
+}
+
+.node-chip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(0, 115, 176, 0.38);
+  transition: background-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.node-chip:hover .node-chip-dot,
+.node-chip.is-active .node-chip-dot {
+  background: var(--portal-blue);
+  box-shadow: 0 0 0 3px rgba(0, 132, 204, 0.18);
 }
 
 /* 多节点覆盖：浅色页面上的点阵地球。只保留球体本身，不再铺深色底板。 */
@@ -902,6 +980,34 @@ button:focus-visible,
   color: var(--portal-muted);
 }
 
+.globe-hint {
+  position: absolute;
+  right: 0;
+  bottom: -24px;
+  left: 0;
+  margin: 0;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--portal-muted);
+  pointer-events: none;
+}
+
+/* 切页入场动效：轻淡入，不位移整页避免与局部 v-reveal 叠加或影响首帧定位 */
+.page-stage {
+  animation: pageStageIn 0.2s ease-out;
+}
+
+@keyframes pageStageIn {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
 /* ?globe-debug=1 时的状态行（默认不显示） */
 .globe-debug {
   position: absolute;
@@ -1154,35 +1260,73 @@ p:last-child {
   .metrics-intro {
     border-right: 0;
     border-bottom: 1px solid var(--portal-line);
-    padding: 46px 0 34px;
+    padding: 36px 0 22px;
+  }
+
+  .metrics-layout {
+    gap: 0;
+  }
+
+  .metrics-intro h2 {
+    max-width: none;
+    font-size: clamp(30px, 8.2vw, 40px);
+    line-height: 1.12;
+  }
+
+  .metrics-intro p {
+    max-width: none;
+    margin-top: 10px;
+    font-size: 14px;
+    line-height: 1.7;
   }
 
   .metrics-grid {
     grid-template-columns: 1fr;
+    gap: 12px;
+    padding: 18px 0 32px;
   }
 
   .metric-item {
-    min-height: 156px;
-    border-right: 0;
-    border-bottom: 1px solid var(--portal-line);
-    padding: 28px 0;
+    min-height: 0;
+    padding: 18px 20px;
+    border: 1px solid var(--portal-line);
+    border-radius: 10px;
+    background: rgba(251, 253, 255, 0.82);
   }
 
   .metric-item:last-child {
-    border-bottom: 0;
+    border-right: 1px solid var(--portal-line);
+    border-bottom: 1px solid var(--portal-line);
+  }
+
+  .metric-value {
+    flex-direction: row;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+    width: 100%;
+    min-width: 0;
+    margin-top: 10px;
+    padding-bottom: 12px;
+  }
+
+  .metric-note {
+    max-width: none;
+    margin-top: 10px;
   }
 
   .metric-number strong {
-    font-size: clamp(46px, 13vw, 68px);
+    font-size: clamp(38px, 10.5vw, 52px);
+    line-height: 0.94;
   }
 
   .metric-unit {
-    font-size: clamp(20px, 6vw, 28px);
+    font-size: clamp(16px, 4.4vw, 20px);
   }
 
   .metric-number sup {
-    padding-top: 6px;
-    font-size: clamp(20px, 5vw, 28px);
+    padding-top: 2px;
+    font-size: clamp(18px, 4.8vw, 24px);
   }
 
   .subpage-hero {

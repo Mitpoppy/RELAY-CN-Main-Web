@@ -58,7 +58,7 @@ const workAreas = computed(() => [
     <section class="subpage-metrics" :aria-label="t('about.metricsSummary')">
       <div class="page-container subpage-metric-grid">
         <div v-for="(stat, index) in stats" :key="stat.label" v-reveal="{ delay: index * 80 }">
-          <span>{{ stat.value }}</span>
+          <span v-count-up.scroll>{{ stat.value }}</span>
           <p>{{ stat.label }}</p>
         </div>
       </div>

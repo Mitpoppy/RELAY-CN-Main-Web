@@ -1,4 +1,5 @@
 <script setup>
+import { nextTick, onBeforeUnmount, ref } from 'vue';
 import Footer from '../../components/template/Footer.vue';
 import IconSymbol from '../../components/IconSymbol.vue';
 import { serviceLinks } from '../../data/serviceLinks';
@@ -6,6 +7,39 @@ import { useI18n } from '../../i18n';
 import clientScreenshot from '../../assets/image/projects/libgdx-bridges-over-lava.webp';
 
 const { t, locale } = useI18n();
+
+// 轻量图片灯箱：点击游戏截图放大查看，支持 Esc 与点击遮罩关闭并恢复焦点。
+const previewModal = ref(null);
+const closeButton = ref(null);
+let previewTrigger = null;
+
+const handleLightboxKeydown = (event) => {
+  if (event.key === 'Escape') {
+    closePreview();
+  }
+};
+
+const openPreview = (screenshot, event) => {
+  previewTrigger = event.currentTarget;
+  previewModal.value = screenshot;
+  document.addEventListener('keydown', handleLightboxKeydown);
+  nextTick(() => closeButton.value?.focus());
+};
+
+const closePreview = () => {
+  if (!previewModal.value) {
+    return;
+  }
+  previewModal.value = null;
+  document.removeEventListener('keydown', handleLightboxKeydown);
+  const trigger = previewTrigger;
+  previewTrigger = null;
+  nextTick(() => trigger?.focus());
+};
+
+onBeforeUnmount(() => {
+  document.removeEventListener('keydown', handleLightboxKeydown);
+});
 
 // 官网只收录已核实的公开仓库。仓库名同时用作链接，两个语言版本共用同一份目录。
 const groups = [
@@ -121,7 +155,15 @@ const groups = [
               <IconSymbol class="project-link-icon" name="open" size="18" />
             </a>
             <figure v-if="project.screenshot" class="client-preview">
-              <img :src="project.screenshot.src" :alt="t('projects.imageAlt')" width="1024" height="640" loading="lazy" decoding="async">
+              <button
+                type="button"
+                class="client-preview-trigger"
+                :aria-label="`${t('projects.imageCaption')} — ${t('projects.zoomHint')}`"
+                @click="openPreview(project.screenshot, $event)"
+              >
+                <img :src="project.screenshot.src" :alt="t('projects.imageAlt')" width="1024" height="640" loading="lazy" decoding="async">
+                <span class="client-preview-badge" aria-hidden="true">{{ t('projects.zoomHint') }}</span>
+              </button>
               <figcaption>
                 <span>{{ t('projects.imageCaption') }}</span>
                 <a :href="project.screenshot.source">
@@ -135,6 +177,30 @@ const groups = [
       </section>
     </div>
   </main>
+  <Teleport to="body">
+    <div
+      v-if="previewModal"
+      class="lightbox-backdrop"
+      role="dialog"
+      aria-modal="true"
+      :aria-label="t('projects.imageCaption')"
+      @click.self="closePreview"
+    >
+      <div class="lightbox-dialog">
+        <button
+          ref="closeButton"
+          type="button"
+          class="lightbox-close"
+          :aria-label="t('projects.closePreview')"
+          @click="closePreview"
+        >
+          ×
+        </button>
+        <img :src="previewModal.src" :alt="t('projects.imageAlt')" width="1024" height="640">
+        <p class="lightbox-caption">{{ t('projects.imageCaption') }}</p>
+      </div>
+    </div>
+  </Teleport>
   <Footer />
 </template>
 
@@ -168,13 +234,62 @@ const groups = [
 }
 
 .client-preview {
-  margin: 0;
+  margin: 6px 0 4px;
+}
+
+.client-preview-trigger {
+  position: relative;
+  display: block;
+  width: 100%;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--portal-line);
+  border-radius: 10px;
+  background: #0d141d;
+  box-shadow: 0 14px 36px rgba(17, 19, 25, 0.1);
+  cursor: zoom-in;
+  transition:
+    border-color 0.24s ease,
+    box-shadow 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.client-preview-trigger:hover {
+  border-color: rgba(0, 115, 176, 0.35);
+  box-shadow: 0 20px 44px rgba(17, 19, 25, 0.15);
+  transform: translateY(-2px);
 }
 
 .client-preview img {
   display: block;
   width: 100%;
   height: auto;
+  transition: transform 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.client-preview-trigger:hover img {
+  transform: scale(1.018);
+}
+
+.client-preview-badge {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(16, 24, 40, 0.72);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  backdrop-filter: blur(8px);
+  opacity: 0.86;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+.client-preview-trigger:hover .client-preview-badge {
+  opacity: 1;
+  transform: translateY(-1px);
 }
 
 .client-preview figcaption {
@@ -183,7 +298,7 @@ const groups = [
   align-items: center;
   justify-content: space-between;
   gap: 0 12px;
-  padding: 4px 0;
+  padding: 6px 2px 2px;
   color: var(--portal-ink-soft);
   font-size: 13px;
   line-height: 1.5;
@@ -240,6 +355,12 @@ const groups = [
   padding: 18px 10px;
   border-radius: var(--portal-radius);
   overflow-wrap: anywhere;
+  transition: background-color 0.22s ease, color 0.22s ease;
+}
+
+.project-link > div,
+.project-link-icon {
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), color 0.22s ease;
 }
 
 .project-link:hover,
@@ -248,6 +369,13 @@ const groups = [
   color: var(--portal-blue);
 }
 
+.project-link:hover > div {
+  transform: translateX(4px);
+}
+
+.project-link:hover .project-link-icon {
+  transform: translate(2px, -2px);
+}
 .project-link h3 {
   margin: 0;
   font-size: 19px;
@@ -275,6 +403,82 @@ const groups = [
 
   .project-link {
     padding-inline: 2px;
+  }
+}
+
+.lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(16, 24, 40, 0.8);
+  backdrop-filter: blur(8px);
+  animation: lightboxFade 0.18s ease-out;
+}
+
+.lightbox-dialog {
+  position: relative;
+  width: min(100%, 1040px);
+  animation: lightboxZoom 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.lightbox-dialog img {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: calc(100dvh - 110px);
+  object-fit: contain;
+  border-radius: 10px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+}
+
+.lightbox-close {
+  position: absolute;
+  top: -48px;
+  right: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 999px;
+  background: rgba(16, 24, 40, 0.65);
+  color: #fff;
+  font-size: 24px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 0.18s ease, border-color 0.18s ease;
+}
+
+.lightbox-close:hover {
+  border-color: #fff;
+  background: rgba(0, 115, 176, 0.9);
+}
+
+.lightbox-caption {
+  margin: 12px 0 0;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.86);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+@keyframes lightboxFade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes lightboxZoom {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: none;
   }
 }
 </style>

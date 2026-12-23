@@ -8,6 +8,7 @@ import { useI18n } from '../../i18n';
 
 const typedLine = ref('');
 const isProviderHovered = ref(false);
+const activeNodeKey = ref(null);
 let typingTimer = null;
 const { locale, t } = useI18n();
 
@@ -90,6 +91,10 @@ const nodes = computed(() => nodePositions.map((node) => ({
   ...node,
   city: t(node.cityKey),
 })));
+
+const toggleNode = (key) => {
+  activeNodeKey.value = activeNodeKey.value === key ? null : key;
+};
 
 const providerLogos = [
   { src: new URL('../../assets/image/coop/pccw.a8170082.svg', import.meta.url).href, alt: 'PCCW' },
@@ -235,7 +240,7 @@ onBeforeUnmount(() => {
             <small>{{ metric.label }}</small>
             <div class="metric-value" role="group" :aria-label="`${metric.major}${metric.suffix}${metric.unit}`">
               <div class="metric-number">
-                <strong>{{ metric.major }}</strong>
+                <strong v-count-up>{{ metric.major }}</strong>
                 <sup>{{ metric.suffix }}</sup>
               </div>
               <span class="metric-unit">{{ metric.unit }}</span>
@@ -349,11 +354,21 @@ onBeforeUnmount(() => {
             {{ t('home.networkDesc') }}
           </p>
           <ul class="node-list">
-            <li v-for="node in nodes" :key="node.key">{{ node.city }}</li>
+            <li v-for="node in nodes" :key="node.key">
+              <button
+                type="button"
+                class="node-chip"
+                :class="{ 'is-active': activeNodeKey === node.key }"
+                :aria-pressed="(activeNodeKey === node.key).toString()"
+                @click="toggleNode(node.key)"
+              >
+                <span class="node-chip-dot" aria-hidden="true"></span>{{ node.city }}
+              </button>
+            </li>
           </ul>
         </div>
         <div class="topology-map" aria-hidden="true" v-reveal="{ delay: 90 }">
-          <GlobeCoverage :markers="nodes" />
+          <GlobeCoverage :markers="nodes" :focused-key="activeNodeKey" @select-node="toggleNode" />
         </div>
       </div>
     </section>

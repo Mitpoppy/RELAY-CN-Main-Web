@@ -16,7 +16,11 @@
         {{ t('common.reloadPage') }}
       </button>
     </div>
-    <router-view></router-view>
+    <router-view v-slot="{ Component, route: activeRoute }">
+      <div :key="activeRoute.path" class="page-stage">
+        <component :is="Component" />
+      </div>
+    </router-view>
   </div>
 </template>
 

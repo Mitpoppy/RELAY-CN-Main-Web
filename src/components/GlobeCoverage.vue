@@ -1,43 +1,72 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
-import { geoGraticule10, geoOrthographic, geoPath } from 'd3-geo';
-import { feature } from 'topojson-client';
-import landTopology from 'world-atlas/land-110m.json';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import worldMapUrl from '../assets/image/world-map.svg';
-import { AUTO_RESUME_DELAY, INERTIA_STOP, applyDrag, flickVelocity, stepRotation } from './globeRotation';
+import { AUTO_RESUME_DELAY, INERTIA_STOP, THETA_MAX, THETA_MIN, applyDrag, clamp, flickVelocity, stepRotation } from './globeRotation';
 import { useI18n } from '../i18n';
 import { createMediaQuery } from '../mediaQuery.js';
 
-// 多节点覆盖：用 d3-geo 的正射投影在 2D canvas 上画一颗可拖动的点阵/矢量地球。
-// 不依赖 WebGL，无法获取 2D 上下文时改用静态地图。
+// 多节点覆盖：用 d3-geo 正射投影在 2D canvas 上渲染矢量地球。
+// 特性：跨区域骨干弧线与流光、围绕东亚缓幅巡航、聚焦微放大 + 球面气泡标签 + 双向点击、立体光影。
 const props = defineProps({
   /** 节点列表。按以度为单位的 lng、lat 投影，只绘制当前朝向观察者的节点。 */
   markers: { type: Array, default: () => [] },
+  /** 当前聚焦的节点 key；变化时平滑转到该节点、微放大并显示气泡标签。 */
+  focusedKey: { type: String, default: null },
 });
+
+const emit = defineEmits(['select-node']);
 
 const { t } = useI18n();
 
 const PALETTE = {
-  oceanLight: '#f4f8fd',
-  oceanDark: '#cfdcec',
-  land: '#2c4159',
-  landEdge: 'rgba(44, 65, 89, 0.35)',
-  graticule: 'rgba(0, 115, 176, 0.07)',
-  rim: 'rgba(0, 115, 176, 0.26)',
-  glow: 'rgba(0, 115, 176, 0.13)',
+  oceanLight: '#f6faff',
+  oceanMid: '#dde9f6',
+  oceanDark: '#c5d7ec',
+  land: '#283d55',
+  landHighlight: 'rgba(130, 178, 218, 0.28)',
+  graticule: 'rgba(0, 115, 176, 0.075)',
+  rim: 'rgba(0, 115, 176, 0.32)',
+  glow: 'rgba(0, 132, 204, 0.16)',
+  arc: 'rgba(0, 132, 204, 0.34)',
+  arcActive: 'rgba(0, 132, 204, 0.72)',
+  arcPacket: '#38bdf8',
   marker: '#0073b0',
-  markerRing: 'rgba(255, 255, 255, 0.9)',
+  markerActive: '#0084cc',
+  markerRing: 'rgba(255, 255, 255, 0.96)',
   markerHalo: 'rgba(0, 115, 176, 0.18)',
 };
 
-const MARKER_RADIUS = 0.015; // 相对球体半径
-const MIN_FRAME_INTERVAL = 1000 / 40; // 最高 40fps，省电
+// 跨区域骨干互联弧线（按节点 key 配对）
+const ARC_PAIRS = [
+  ['chengdu', 'beijing'],
+  ['beijing', 'zhenjiang'],
+  ['zhenjiang', 'shaoxing'],
+  ['zhenjiang', 'guangzhou'],
+  ['chengdu', 'guangzhou'],
+  ['guangzhou', 'hong-kong'],
+  ['beijing', 'hong-kong'],
+];
+
+const MARKER_RADIUS = 0.015;
+const MIN_FRAME_INTERVAL = 1000 / 40;
+const FOCUS_LERP_RATE = 0.13;
+const ZOOM_LERP_RATE = 0.12;
+const FOCUS_EPSILON = 0.004;
+const ZOOM_REST = 1;
+const ZOOM_FOCUSED = 1.38;
+const CLICK_MAX_DRAG_PX = 6;
+const HIT_RADIUS_PX = 22;
+
+// 东亚巡航中心与摆幅：让 6 个国内/港澳节点默认常驻正面视野
+const CRUISE_CENTER_PHI = 1.88; // ~108°E
+const CRUISE_CENTER_THETA = 0.48; // ~27.5°N
+const CRUISE_PHI_SWING = 0.34; // 左右约 ±19.5°
+const CRUISE_THETA_SWING = 0.045;
+const CRUISE_SPEED = 0.00034; // 约 18.5s 一个来回
 
 const DEG = 180 / Math.PI;
 const RAD = Math.PI / 180;
-
-const land = feature(landTopology, landTopology.objects.land);
-const graticule = geoGraticule10();
+const TWO_PI = Math.PI * 2;
 
 const holder = ref(null);
 const canvas = ref(null);
@@ -51,8 +80,9 @@ const renderer = ref('canvas2d');
 const isFallback = computed(() => isUnsupported.value);
 
 let ctx = null;
-let projection = null;
-let path = null;
+let engine = null;
+let enginePromise = null;
+let isUnmounted = false;
 let rafId = 0;
 let startupFrame = 0;
 let frames = 0;
@@ -68,28 +98,42 @@ let redrawNeeded = true;
 let stopDensityListener;
 let stopMotionListener;
 const motionQuery = createMediaQuery('(prefers-reduced-motion: reduce)');
-/** 无法跟踪动态偏好时禁用自转和惯性，仍响应直接拖动。 */
+/** 无法跟踪动态偏好时禁用自转、惯性和流光，仍响应直接拖动和点击聚焦。 */
 const reduceMotion = () => motionQuery?.matches ?? true;
 
-// 视角：phi = 经度（弧度），theta = 纬度（弧度）
-let phi = 1.83; // 约 105°E，正对东亚
-let theta = 0.5; // 约 29°N
-let velocity = 0; // 弧度/毫秒
+// 视角状态
+let phi = CRUISE_CENTER_PHI;
+let theta = CRUISE_CENTER_THETA;
+let zoom = ZOOM_REST;
+let targetZoom = ZOOM_REST;
+let cruisePhase = 0;
+let velocity = 0;
 let autoRotate = true;
+let focusTarget = null;
 let activePointerId = null;
+let pointerDownX = 0;
+let pointerDownY = 0;
+let dragDistance = 0;
 let lastPointerX = 0;
 let lastPointerY = 0;
 let lastPointerTime = 0;
+let projectedMarkers = []; // 每帧缓存的可见节点屏幕坐标，用于球面点击命中
+
+const shortestAngleDiff = (from, to) => {
+  let diff = (to - from) % TWO_PI;
+  if (diff > Math.PI) diff -= TWO_PI;
+  if (diff < -Math.PI) diff += TWO_PI;
+  return diff;
+};
 
 const project = (lng, lat) => {
-  if (!projection) {
+  if (!engine) {
     return null;
   }
-  const point = projection([lng, lat]);
+  const point = engine.projection([lng, lat]);
   return point && Number.isFinite(point[0]) ? point : null;
 };
 
-// 判断点是否在朝向观察者的半球（正射投影下 d3 会把背面点压到边缘，需要自己剔除）
 const isVisible = (lng, lat) => {
   const cosLat = Math.cos(lat * RAD);
   const dot = cosLat * Math.cos(lng * RAD) * Math.cos(phi) * Math.cos(theta)
@@ -98,8 +142,131 @@ const isVisible = (lng, lat) => {
   return dot > 0.02;
 };
 
-const drawMarkers = (radius) => {
-  props.markers.forEach((marker) => {
+const drawRoundedRect = (x, y, w, h, r) => {
+  const rad = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad);
+  ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad);
+  ctx.arcTo(x, y, x + w, y, rad);
+  ctx.closePath();
+};
+
+const drawArcs = (radius, time) => {
+  if (!engine?.geoInterpolate) {
+    return;
+  }
+  const byKey = new Map(props.markers.map((m) => [m.key, m]));
+  const animateFlow = !reduceMotion();
+  const baseT = animateFlow ? ((time || 0) % 3200) / 3200 : 0;
+
+  ARC_PAIRS.forEach(([fromKey, toKey], index) => {
+    const a = byKey.get(fromKey);
+    const b = byKey.get(toKey);
+    if (!a || !b) {
+      return;
+    }
+
+    const interp = engine.geoInterpolate([a.lng, a.lat], [b.lng, b.lat]);
+    const steps = 20;
+    const pts = [];
+    for (let i = 0; i <= steps; i += 1) {
+      const [lng, lat] = interp(i / steps);
+      if (isVisible(lng, lat)) {
+        const pt = project(lng, lat);
+        pts.push(pt);
+      } else {
+        pts.push(null);
+      }
+    }
+
+    const isHighlighted = Boolean(
+      props.focusedKey && (props.focusedKey === fromKey || props.focusedKey === toKey),
+    );
+
+    ctx.beginPath();
+    let penDown = false;
+    for (const pt of pts) {
+      if (!pt) {
+        penDown = false;
+        continue;
+      }
+      if (!penDown) {
+        ctx.moveTo(pt[0], pt[1]);
+        penDown = true;
+      } else {
+        ctx.lineTo(pt[0], pt[1]);
+      }
+    }
+    ctx.strokeStyle = isHighlighted ? PALETTE.arcActive : PALETTE.arc;
+    ctx.lineWidth = isHighlighted ? Math.max(1.5, radius * 0.0075) : Math.max(1, radius * 0.005);
+    ctx.stroke();
+
+    // 沿骨干弧线流动的数据光点
+    if (animateFlow) {
+      const flowT = (baseT + index * 0.19) % 1;
+      const [fLng, fLat] = interp(flowT);
+      if (isVisible(fLng, fLat)) {
+        const head = project(fLng, fLat);
+        if (head) {
+          const pr = Math.max(2.1, radius * 0.011) * (isHighlighted ? 1.25 : 1);
+          ctx.beginPath();
+          ctx.arc(head[0], head[1], pr * 2.1, 0, TWO_PI);
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.28)';
+          ctx.fill();
+
+          ctx.beginPath();
+          ctx.arc(head[0], head[1], pr, 0, TWO_PI);
+          ctx.fillStyle = PALETTE.arcPacket;
+          ctx.fill();
+        }
+      }
+    }
+  });
+};
+
+const drawFocusBubble = (x, y, label, canvasWidth) => {
+  ctx.save();
+  ctx.font = '700 12px system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
+  const textWidth = ctx.measureText(label).width;
+  const padX = 10;
+  const bubbleW = textWidth + padX * 2;
+  const bubbleH = 26;
+  const bx = clamp(x - bubbleW / 2, 10, canvasWidth - bubbleW - 10);
+  const by = Math.max(10, y - bubbleH - 14);
+
+  ctx.shadowColor = 'rgba(16, 24, 40, 0.16)';
+  ctx.shadowBlur = 12;
+  ctx.shadowOffsetY = 4;
+  drawRoundedRect(bx, by, bubbleW, bubbleH, 7);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.96)';
+  ctx.fill();
+
+  ctx.shadowColor = 'transparent';
+  ctx.strokeStyle = 'rgba(0, 115, 176, 0.35)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.fillStyle = '#0073b0';
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'center';
+  ctx.fillText(label, bx + bubbleW / 2, by + bubbleH / 2 + 0.5);
+  ctx.restore();
+};
+
+const drawMarkers = (radius, time, canvasWidth) => {
+  const animatePulse = !reduceMotion();
+  const basePulse = animatePulse ? ((time || 0) % 2400) / 2400 : 0;
+  projectedMarkers = [];
+
+  const ordered = props.markers.slice().sort((a, b) => (
+    (a.key === props.focusedKey ? 1 : 0) - (b.key === props.focusedKey ? 1 : 0)
+  ));
+
+  let focusedBubble = null;
+
+  ordered.forEach((marker, idx) => {
     if (!isVisible(marker.lng, marker.lat)) {
       return;
     }
@@ -108,30 +275,52 @@ const drawMarkers = (radius) => {
       return;
     }
     const [x, y] = point;
+    projectedMarkers.push({ key: marker.key, x, y });
+
+    const isFocused = Boolean(props.focusedKey && marker.key === props.focusedKey);
     const depth = Math.max(0.35, Math.min(1, Math.cos((marker.lat - theta * DEG) * RAD)));
-    const r = Math.max(2.4, radius * MARKER_RADIUS) * (0.75 + depth * 0.45);
+    const r = Math.max(2.6, radius * MARKER_RADIUS) * (0.75 + depth * 0.45) * (isFocused ? 1.32 : 1);
+
+    if (animatePulse) {
+      const phase = (basePulse + idx * 0.16) % 1;
+      const ringRadius = r * (1.2 + phase * (isFocused ? 3.2 : 2.2));
+      const ringAlpha = (1 - phase) * (isFocused ? 0.58 : 0.28);
+      ctx.beginPath();
+      ctx.arc(x, y, ringRadius, 0, TWO_PI);
+      ctx.strokeStyle = `rgba(0, 132, 204, ${ringAlpha.toFixed(3)})`;
+      ctx.lineWidth = isFocused ? 1.8 : 1.1;
+      ctx.stroke();
+    }
 
     ctx.beginPath();
-    ctx.arc(x, y, r * 2.1, 0, Math.PI * 2);
-    ctx.fillStyle = PALETTE.markerHalo;
+    ctx.arc(x, y, r * (isFocused ? 2.5 : 2.0), 0, TWO_PI);
+    ctx.fillStyle = isFocused ? 'rgba(0, 132, 204, 0.26)' : PALETTE.markerHalo;
     ctx.fill();
 
     ctx.beginPath();
-    ctx.arc(x, y, r, 0, Math.PI * 2);
-    ctx.fillStyle = PALETTE.marker;
+    ctx.arc(x, y, r, 0, TWO_PI);
+    ctx.fillStyle = isFocused ? PALETTE.markerActive : PALETTE.marker;
     ctx.fill();
 
     ctx.beginPath();
-    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.arc(x, y, r, 0, TWO_PI);
     ctx.strokeStyle = PALETTE.markerRing;
-    ctx.lineWidth = Math.max(1, r * 0.32);
+    ctx.lineWidth = Math.max(1.2, r * 0.34);
     ctx.stroke();
+
+    if (isFocused && marker.city) {
+      focusedBubble = { x, y, label: marker.city };
+    }
   });
+
+  if (focusedBubble) {
+    drawFocusBubble(focusedBubble.x, focusedBubble.y, focusedBubble.label, canvasWidth);
+  }
 };
 
 const render = (time) => {
   const box = holder.value;
-  if (!ctx || !projection || !box) {
+  if (!ctx || !engine || !box) {
     return;
   }
   lastDrawAt = time;
@@ -139,62 +328,149 @@ const render = (time) => {
   const width = canvas.value.width / dpr.value;
   const height = canvas.value.height / dpr.value;
   const cx = width / 2;
-  const cy = height / 2;
-  const radius = Math.min(width, height) / 2 - 6;
+  const cy = height / 2 - 4;
+  const radius = Math.min(width, height) / 2 - 14;
 
   ctx.setTransform(dpr.value, 0, 0, dpr.value, 0, 0);
   ctx.clearRect(0, 0, width, height);
 
-  projection
-    .translate([cx, cy])
-    .scale(radius)
-    .rotate([-phi * DEG, -theta * DEG, 0])
-    .precision(0.6);
-
-  // 外发光
-  const glow = ctx.createRadialGradient(cx, cy, radius * 0.62, cx, cy, radius * 1.16);
-  glow.addColorStop(0, PALETTE.glow);
-  glow.addColorStop(1, 'rgba(0, 115, 176, 0)');
+  // 底部悬浮接触阴影
+  ctx.save();
+  ctx.translate(cx, cy + radius + 5);
+  ctx.scale(1, 0.16);
+  const shadow = ctx.createRadialGradient(0, 0, 0, 0, 0, radius * 0.72);
+  shadow.addColorStop(0, 'rgba(16, 24, 40, 0.16)');
+  shadow.addColorStop(0.6, 'rgba(16, 24, 40, 0.06)');
+  shadow.addColorStop(1, 'rgba(16, 24, 40, 0)');
   ctx.beginPath();
-  ctx.arc(cx, cy, radius * 1.16, 0, Math.PI * 2);
+  ctx.arc(0, 0, radius * 0.72, 0, TWO_PI);
+  ctx.fillStyle = shadow;
+  ctx.fill();
+  ctx.restore();
+
+  // 大气外发光
+  const glow = ctx.createRadialGradient(cx, cy, radius * 0.72, cx, cy, radius * 1.12);
+  glow.addColorStop(0, PALETTE.glow);
+  glow.addColorStop(1, 'rgba(0, 132, 204, 0)');
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius * 1.12, 0, TWO_PI);
   ctx.fillStyle = glow;
   ctx.fill();
 
-  // 球体（海洋）：轻微上浅下深，像一颗有体积的球
-  const ocean = ctx.createRadialGradient(cx - radius * 0.3, cy - radius * 0.34, radius * 0.1, cx, cy, radius);
+  engine.projection
+    .translate([cx, cy])
+    .scale(radius * zoom)
+    .rotate([-phi * DEG, -theta * DEG, 0])
+    .precision(0.6);
+
+  // 球体内部裁剪：放大聚焦时仍保持整洁的圆形镜头边界
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, TWO_PI);
+  ctx.clip();
+
+  // 海洋球面立体渐变
+  const ocean = ctx.createRadialGradient(
+    cx - radius * 0.34,
+    cy - radius * 0.36,
+    radius * 0.08,
+    cx,
+    cy,
+    radius * 1.05,
+  );
   ocean.addColorStop(0, PALETTE.oceanLight);
+  ocean.addColorStop(0.58, PALETTE.oceanMid);
   ocean.addColorStop(1, PALETTE.oceanDark);
   ctx.beginPath();
-  path({ type: 'Sphere' });
+  ctx.arc(cx, cy, radius, 0, TWO_PI);
   ctx.fillStyle = ocean;
   ctx.fill();
 
   // 经纬网
   ctx.beginPath();
-  path(graticule);
+  engine.path(engine.graticule);
   ctx.strokeStyle = PALETTE.graticule;
-  ctx.lineWidth = Math.max(0.5, radius * 0.004);
+  ctx.lineWidth = Math.max(0.5, radius * 0.0038);
   ctx.stroke();
 
   // 陆地
   ctx.beginPath();
-  path(land);
+  engine.path(engine.land);
   ctx.fillStyle = PALETTE.land;
   ctx.fill();
-  ctx.strokeStyle = PALETTE.landEdge;
-  ctx.lineWidth = Math.max(0.4, radius * 0.003);
+  ctx.strokeStyle = PALETTE.landHighlight;
+  ctx.lineWidth = Math.max(0.5, radius * 0.0032);
   ctx.stroke();
 
-  // 球体轮廓
+  // 跨区域骨干弧线与流光
+  drawArcs(radius, time);
+
+  // 菲涅尔大气边缘内发光 + 左上角柔和镜面高光
+  const fresnel = ctx.createRadialGradient(cx, cy, radius * 0.72, cx, cy, radius);
+  fresnel.addColorStop(0, 'rgba(255, 255, 255, 0)');
+  fresnel.addColorStop(0.84, 'rgba(186, 224, 250, 0.22)');
+  fresnel.addColorStop(1, 'rgba(255, 255, 255, 0.58)');
   ctx.beginPath();
-  path({ type: 'Sphere' });
+  ctx.arc(cx, cy, radius, 0, TWO_PI);
+  ctx.fillStyle = fresnel;
+  ctx.fill();
+
+  const specular = ctx.createRadialGradient(
+    cx - radius * 0.38,
+    cy - radius * 0.4,
+    0,
+    cx - radius * 0.38,
+    cy - radius * 0.4,
+    radius * 0.56,
+  );
+  specular.addColorStop(0, 'rgba(255, 255, 255, 0.36)');
+  specular.addColorStop(1, 'rgba(255, 255, 255, 0)');
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, TWO_PI);
+  ctx.fillStyle = specular;
+  ctx.fill();
+
+  ctx.restore();
+
+  // 球体精致外轮廓
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, TWO_PI);
   ctx.strokeStyle = PALETTE.rim;
-  ctx.lineWidth = Math.max(1, radius * 0.006);
+  ctx.lineWidth = Math.max(1, radius * 0.0055);
   ctx.stroke();
 
-  drawMarkers(radius);
+  // 节点标记与气泡标签（画在裁剪外，避免气泡被球边截断）
+  drawMarkers(radius, time, width);
 
   frames += 1;
+};
+
+const stepFocusAndZoom = (delta) => {
+  const step = Math.min(delta, 48) / 16.7;
+
+  if (Math.abs(targetZoom - zoom) > 0.002) {
+    const zFactor = 1 - Math.pow(1 - ZOOM_LERP_RATE, step);
+    zoom += (targetZoom - zoom) * zFactor;
+  } else {
+    zoom = targetZoom;
+  }
+
+  if (!focusTarget) {
+    return;
+  }
+  const factor = 1 - Math.pow(1 - FOCUS_LERP_RATE, step);
+  const dPhi = shortestAngleDiff(phi, focusTarget.phi);
+  const dTheta = focusTarget.theta - theta;
+
+  if (Math.abs(dPhi) < FOCUS_EPSILON && Math.abs(dTheta) < FOCUS_EPSILON) {
+    phi = focusTarget.phi;
+    theta = focusTarget.theta;
+    focusTarget = null;
+    return;
+  }
+
+  phi += dPhi * factor;
+  theta += dTheta * factor;
 };
 
 const tick = (time) => {
@@ -207,30 +483,47 @@ const tick = (time) => {
     updateRendering();
     return;
   }
-  const delta = lastFrameTime ? time - lastFrameTime : 16.7;
+  const delta = lastFrameTime ? Math.min(time - lastFrameTime, 48) : 16.7;
   lastFrameTime = time;
 
-  const next = stepRotation({
-    phi,
-    velocity,
-    isDragging: activePointerId !== null,
-    autoRotate,
-    reduceMotion: reduceMotion(),
-    inView,
-  }, delta);
-  phi = next.phi;
-  velocity = next.velocity;
+  if (activePointerId === null) {
+    stepFocusAndZoom(delta);
+
+    if (!focusTarget) {
+      if (Math.abs(velocity) > INERTIA_STOP) {
+        // 甩动惯性仍复用 globeRotation 纯函数
+        const next = stepRotation({
+          phi,
+          velocity,
+          isDragging: false,
+          autoRotate: false,
+          reduceMotion: reduceMotion(),
+          inView,
+        }, delta);
+        phi = next.phi;
+        velocity = next.velocity;
+      } else if (autoRotate && !props.focusedKey && !reduceMotion()) {
+        // 围绕东亚缓幅巡航，让国内/港澳节点常驻正面视野
+        cruisePhase += delta * CRUISE_SPEED;
+        const desiredPhi = CRUISE_CENTER_PHI + Math.sin(cruisePhase) * CRUISE_PHI_SWING;
+        const desiredTheta = CRUISE_CENTER_THETA + Math.sin(cruisePhase * 0.7) * CRUISE_THETA_SWING;
+        const blend = 1 - Math.pow(1 - 0.06, delta / 16.7);
+        phi += shortestAngleDiff(phi, desiredPhi) * blend;
+        theta += (desiredTheta - theta) * blend;
+      }
+    }
+  }
 
   render(time);
   redrawNeeded = false;
   updateRendering();
 };
 
-// 离屏或静止时停止预约帧；拖动、尺寸和动态偏好变化时只按需重画。
 const updateRendering = () => {
+  const zooming = Math.abs(targetZoom - zoom) > 0.002;
   const moving = activePointerId === null && !reduceMotion()
-    && (autoRotate || Math.abs(velocity) > INERTIA_STOP);
-  if (!ctx || !projection || !inView || document.hidden || (!redrawNeeded && !moving)) {
+    && (autoRotate || Boolean(focusTarget) || zooming || Math.abs(velocity) > INERTIA_STOP || Boolean(props.focusedKey));
+  if (!ctx || !engine || !inView || document.hidden || (!redrawNeeded && !moving)) {
     window.cancelAnimationFrame(rafId);
     rafId = 0;
     lastFrameTime = 0;
@@ -243,6 +536,10 @@ const updateRendering = () => {
 
 const requestRender = () => {
   redrawNeeded = true;
+  if (!engine && inView) {
+    ensureEngine();
+    return;
+  }
   updateRendering();
 };
 
@@ -275,6 +572,27 @@ const syncCanvasSize = () => {
   return true;
 };
 
+const ensureEngine = () => {
+  if (engine || enginePromise || !ctx) {
+    return;
+  }
+  enginePromise = import('./globeEngine.js')
+    .then(({ createGlobeEngine }) => {
+      if (isUnmounted || !ctx) {
+        return;
+      }
+      engine = createGlobeEngine(ctx);
+      renderer.value = 'canvas2d';
+      redrawNeeded = true;
+      updateRendering();
+    })
+    .catch(() => {
+      if (!isUnmounted) {
+        isUnsupported.value = true;
+      }
+    });
+};
+
 const startRendering = () => {
   startupFrame = 0;
   ctx = canvas.value?.getContext('2d');
@@ -283,15 +601,15 @@ const startRendering = () => {
     return;
   }
   if (!syncCanvasSize()) {
-    // 布局还没算好，下一帧再试
     startupFrame = window.requestAnimationFrame(startRendering);
     return;
   }
 
-  projection = geoOrthographic().clipAngle(90);
-  path = geoPath(projection, ctx);
-  renderer.value = 'canvas2d';
-  requestRender();
+  if (engine) {
+    requestRender();
+  } else if (inView) {
+    ensureEngine();
+  }
 };
 
 const restart = () => {
@@ -306,9 +624,72 @@ const restart = () => {
 const scheduleAutoRotate = () => {
   window.clearTimeout(resumeTimer);
   resumeTimer = window.setTimeout(() => {
-    autoRotate = true;
-    updateRendering();
+    if (!props.focusedKey) {
+      autoRotate = true;
+      updateRendering();
+    }
   }, AUTO_RESUME_DELAY);
+};
+
+watch(() => props.focusedKey, (nextKey) => {
+  if (!nextKey) {
+    focusTarget = null;
+    targetZoom = ZOOM_REST;
+    if (reduceMotion()) {
+      zoom = ZOOM_REST;
+    }
+    autoRotate = true;
+    requestRender();
+    return;
+  }
+
+  const marker = props.markers.find((item) => item.key === nextKey);
+  if (!marker) {
+    return;
+  }
+
+  window.clearTimeout(resumeTimer);
+  autoRotate = false;
+  velocity = 0;
+  const targetPhi = marker.lng * RAD;
+  const targetTheta = clamp(marker.lat * RAD, THETA_MIN, THETA_MAX);
+  targetZoom = ZOOM_FOCUSED;
+
+  if (reduceMotion()) {
+    phi = targetPhi;
+    theta = targetTheta;
+    zoom = ZOOM_FOCUSED;
+    focusTarget = null;
+  } else {
+    focusTarget = { phi: targetPhi, theta: targetTheta };
+  }
+  requestRender();
+});
+
+const trySelectMarkerAt = (clientX, clientY) => {
+  const el = canvas.value;
+  if (!el || !projectedMarkers.length) {
+    return;
+  }
+  const rect = el.getBoundingClientRect();
+  const x = clientX - rect.left;
+  const y = clientY - rect.top;
+
+  let hit = null;
+  let minDist = HIT_RADIUS_PX;
+  for (const item of projectedMarkers) {
+    const dist = Math.hypot(item.x - x, item.y - y);
+    if (dist < minDist) {
+      minDist = dist;
+      hit = item;
+    }
+  }
+
+  if (hit) {
+    emit('select-node', hit.key);
+  } else if (props.focusedKey) {
+    emit('select-node', null);
+  }
 };
 
 const handlePointerDown = (event) => {
@@ -321,13 +702,18 @@ const handlePointerDown = (event) => {
 
   activePointerId = event.pointerId;
   autoRotate = false;
+  focusTarget = null;
   velocity = 0;
+  dragDistance = 0;
   window.clearTimeout(resumeTimer);
+  pointerDownX = event.clientX;
+  pointerDownY = event.clientY;
   lastPointerX = event.clientX;
   lastPointerY = event.clientY;
   lastPointerTime = performance.now();
   canvas.value.setPointerCapture?.(event.pointerId);
   canvas.value.classList.add('is-dragging');
+  ensureEngine();
   updateRendering();
 };
 
@@ -340,6 +726,7 @@ const handlePointerMove = (event) => {
   const elapsed = Math.max(now - lastPointerTime, 1);
   const deltaX = event.clientX - lastPointerX;
   const deltaY = event.clientY - lastPointerY;
+  dragDistance = Math.max(dragDistance, Math.hypot(event.clientX - pointerDownX, event.clientY - pointerDownY));
 
   const next = applyDrag({ phi, theta }, -deltaX, deltaY);
   phi = next.phi;
@@ -352,7 +739,7 @@ const handlePointerMove = (event) => {
   requestRender();
 };
 
-const endDrag = (cancelled = false) => {
+const endDrag = (cancelled = false, pointerEvent = null) => {
   if (activePointerId === null) {
     return;
   }
@@ -363,6 +750,15 @@ const endDrag = (cancelled = false) => {
     canvas.value.releasePointerCapture(pointerId);
   }
   canvas.value?.classList.remove('is-dragging');
+
+  if (!cancelled && pointerEvent && dragDistance <= CLICK_MAX_DRAG_PX) {
+    velocity = 0;
+    trySelectMarkerAt(pointerEvent.clientX, pointerEvent.clientY);
+    scheduleAutoRotate();
+    updateRendering();
+    return;
+  }
+
   if (cancelled || reduceMotion() || performance.now() - lastPointerTime > 120) {
     velocity = 0;
   }
@@ -371,9 +767,8 @@ const endDrag = (cancelled = false) => {
 };
 
 const handlePointerEnd = (event) => {
-  // 只有发起拖动的指针可以结束手势；系统取消或捕获丢失时不保留甩动惯性。
   if (event.pointerId === activePointerId) {
-    endDrag(event.type !== 'pointerup');
+    endDrag(event.type !== 'pointerup', event);
   }
 };
 
@@ -388,7 +783,6 @@ const handleResize = () => {
   }, 160);
 };
 
-/** 缩放或切换显示器后，以新的设备像素比重新订阅下一次变化。 */
 const watchDensity = () => {
   stopDensityListener?.();
   const densityQuery = createMediaQuery(`(resolution: ${window.devicePixelRatio}dppx)`);
@@ -402,6 +796,14 @@ const handleDensityChange = () => {
 
 const handleMotionChange = () => {
   velocity = 0;
+  if (reduceMotion()) {
+    if (focusTarget) {
+      phi = focusTarget.phi;
+      theta = focusTarget.theta;
+      focusTarget = null;
+    }
+    zoom = targetZoom;
+  }
   requestRender();
 };
 
@@ -417,7 +819,6 @@ onMounted(() => {
   const params = new URLSearchParams(window.location.search);
   debugVisible.value = params.has('globe-debug');
   const bounds = holder.value.getBoundingClientRect();
-  // 没有可见性观察 API 时保持可绘制，避免首屏下方的地球永久空白。
   inView = typeof IntersectionObserver !== 'function'
     || (bounds.bottom > 0 && bounds.top < window.innerHeight);
 
@@ -458,6 +859,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  isUnmounted = true;
   endDrag(true);
   window.cancelAnimationFrame(rafId);
   window.cancelAnimationFrame(startupFrame);
@@ -476,8 +878,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointerup', handlePointerEnd);
   window.removeEventListener('pointercancel', handlePointerEnd);
   ctx = null;
-  projection = null;
-  path = null;
+  engine = null;
 });
 </script>
 
@@ -492,6 +893,7 @@ onBeforeUnmount(() => {
       decoding="async"
     >
     <p v-if="isFallback" class="globe-note">{{ t('home.globeFallback') }}</p>
+    <p v-else class="globe-hint" aria-hidden="true">{{ t('home.globeHint') }}</p>
     <p v-if="debugVisible" class="globe-debug" aria-hidden="true">
       renderer:{{ renderer }} · size:{{ canvasSize }}px · dpr:{{ dpr }} · frames:{{ frameCount }} · markers:{{ markers.length }}
     </p>
